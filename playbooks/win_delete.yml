@@ -1,0 +1,9 @@
+---
+- name: Delete a file or directory on Windows
+  hosts: "{{ target_host }}"
+  gather_facts: false
+  tasks:
+    - name: Remove path recursively
+      ansible.windows.win_file:
+        path: "{{ path_to_delete }}"
+        state: absent

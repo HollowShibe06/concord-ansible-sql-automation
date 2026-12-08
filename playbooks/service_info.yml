@@ -1,0 +1,42 @@
+---
+- name: Service Status Check
+  hosts: "{{ target_host }}"
+  gather_facts: no
+
+  vars:
+    ansible_connection: winrm
+    ansible_user: "{{ ansible_user }}"
+    ansible_password: "{{ ansible_password }}"
+    server: "{{ server }}"
+
+    service_map:
+      AppGroupA:
+        - Example App Service
+        - Example API Service
+        - Example Background Worker
+        - Example Web Server
+
+      AppGroupB:
+        - Example Identity Service
+
+    services: "{{ service_map.get(server, []) }}"
+
+  tasks:
+    - debug:
+        var: services
+
+    - name: Query current service status (no changes made)
+      ansible.windows.win_service_info:
+        name: "{{ item }}"
+      loop: "{{ services }}"
+      register: service_info
+
+    - name: Print services status
+      debug:
+        msg: "Service {{ item.item }} -> {{ (item.services[0].state) if item.services else 'NOT FOUND / NOT INSTALLED' }}"
+      loop: "{{ service_info.results }}"
+
+    - name: Build service status map (for Concord outVars)
+      set_fact:
+        service_status: "{{ service_status | default({}) | combine({ item.item: (item.services[0].state if item.services else 'NOT_FOUND') }) }}"
+      loop: "{{ service_info.results }}"

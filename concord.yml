@@ -1,0 +1,163 @@
+configuration:
+  arguments:
+    target_host: "example-server-01"
+    server: "AppGroupA"
+    db_instance: "my_database"
+    port: "1433"
+
+flows:
+
+  run_db_query:
+    - expr: ${crypto.exportCredentials('MY_ORG', 'automation_creds', null)}
+      out: myCreds
+
+    - set:
+        query: "SELECT COUNT(*) AS TotalCount FROM dbo.my_table WHERE status = 'error'"
+
+    - task: ansible
+      in:
+        inventoryFile: inventory/hosts.ini
+        playbook: playbooks/db_query.yml
+        extraVars:
+          ansible_user: ${myCreds.username}
+          ansible_password: ${myCreds.password}
+          target_host: ${target_host}
+          db_instance: ${db_instance}
+          port: ${port}
+          query: ${query}
+        outVars:
+          - sql_result
+      out: dbResult
+
+    - set:
+        sql_result: ${dbResult.sql_result.values().iterator().next()}
+
+    - if: "${sql_result.status == 'ok'}"
+      then:
+        - log: "Row count: ${sql_result.rowCount}"
+      else:
+        - log: "Query failed: ${sql_result.error}"
+
+  check_services:
+    - task: ansible
+      in:
+        inventoryFile: inventory/hosts.ini
+        playbook: playbooks/service_info.yml
+        extraVars:
+          ansible_user: ${myCreds.username}
+          ansible_password: ${myCreds.password}
+          target_host: ${target_host}
+          server: ${server}
+        outVars:
+          - service_status
+      out: centralResult
+
+    - set:
+        service_status: ${centralResult.service_status.values().iterator().next()}
+
+    - set:
+        down_services: "${service_status.entrySet().stream().filter(e -> !(e.value.toString().toLowerCase().contains('running') || e.value.toString().toLowerCase().contains('started'))).map(e -> e.key).toList()}"
+
+    - set:
+        any_service_down: ${down_services.size() > 0}
+
+  notify_webhook:
+    - expr: ${crypto.exportAsString('MY_ORG', 'notification_webhook_url', null)}
+      out: webhookUrl
+
+    - task: http
+      in:
+        request: json
+        method: POST
+        url: ${webhookUrl}
+        body:
+          text: ${messageText}
+        response: string
+      out: webhookResponse
+
+    - log: "Webhook response: ${webhookResponse}"
+
+  monitor_services:
+    - expr: ${crypto.exportCredentials('MY_ORG', 'automation_creds', null)}
+      out: myCreds
+
+    - call: check_services
+      in:
+        myCreds: ${myCreds}
+        target_host: ${target_host}
+        server: ${server}
+      out:
+        - service_status
+        - down_services
+        - any_service_down
+
+    - if: "${any_service_down}"
+      then:
+        - log: "Down services detected: ${down_services} -- attempting restart"
+
+        - task: ansible
+          in:
+            inventoryFile: inventory/hosts.ini
+            playbook: playbooks/win_services.yml
+            extraVars:
+              ansible_user: ${myCreds.username}
+              ansible_password: ${myCreds.password}
+              target_host: ${target_host}
+              server: ${server}
+              state: "started"
+              services_to_restart: ${down_services}
+            outVars:
+              - restart_status
+          out: restartResult
+
+        - log: "Restart result: ${restartResult.restart_status.values().iterator().next()}"
+
+        - call: check_services
+          in:
+            myCreds: ${myCreds}
+            target_host: ${target_host}
+            server: ${server}
+          out:
+            - service_status
+            - down_services
+            - any_service_down
+
+        - if: "${any_service_down}"
+          then:
+            - call: notify_webhook
+              in:
+                messageText: "Services still down on ${target_host} (${server}) after restart attempt: ${down_services}"
+      else:
+        - log: "All services healthy on ${target_host} (${server})"
+
+  cleanup_webapp:
+    - expr: ${crypto.exportCredentials('MY_ORG', 'automation_creds', null)}
+      out: myCreds
+
+    - task: ansible
+      in:
+        inventoryFile: inventory/hosts.ini
+        playbook: playbooks/win_delete.yml
+        extraVars:
+          ansible_user: ${myCreds.username}
+          ansible_password: ${myCreds.password}
+          target_host: ${target_host}
+          path_to_delete: ${pathToDelete}
+      out: deleteResult
+
+    - log: "Cleanup finished for ${pathToDelete} on ${target_host}"
+
+triggers:
+
+  - cron:
+      spec: "0 9 * * *"
+      timezone: "America/Mexico_City"
+      entryPoint: run_db_query
+
+  - cron:
+      spec: "*/20 * * * *"
+      timezone: "America/Mexico_City"
+      entryPoint: monitor_services
+      arguments:
+        target_host: "example-server-01"
+        server: "AppGroupA"

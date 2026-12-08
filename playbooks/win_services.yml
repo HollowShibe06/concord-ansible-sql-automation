@@ -1,0 +1,45 @@
+---
+- name: Service Operations
+  hosts: "{{ target_host }}"
+  gather_facts: no
+
+  vars:
+    ansible_connection: winrm
+    ansible_user: "{{ ansible_user }}"
+    ansible_password: "{{ ansible_password }}"
+    server: "{{ server }}"
+    state: "{{ state }}"
+
+    service_map:
+      AppGroupA:
+        - Example App Service
+        - Example API Service
+        - Example Background Worker
+        - Example Web Server
+      AppGroupB:
+        - Example Identity Service
+
+    services: "{{ services_to_restart | default(service_map.get(server, [])) }}"
+
+  tasks:
+    - debug:
+        var: services
+
+    - name: Stop/Enable Services
+      win_service:
+        name: "{{ item }}"
+        state: "{{ state }}"
+        force_dependent_services: yes
+      loop: "{{ services }}"
+      register: service_status
+      ignore_errors: yes
+
+    - name: Printing services status
+      debug:
+        msg: "Service {{ item.item }} -> {{ item.state | default('FAILED: ' + (item.msg | default('unknown error'))) }}"
+      loop: "{{ service_status.results }}"
+
+    - name: Build restart status map (for Concord outVars)
+      set_fact:
+        restart_status: "{{ restart_status | default({}) | combine({ item.item: (item.state | default('FAILED: ' + (item.msg | default('unknown error')))) }) }}"
+      loop: "{{ service_status.results }}"

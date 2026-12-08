@@ -1,0 +1,72 @@
+---
+- name: Query SQL Server
+  hosts: "{{ target_host }}"
+  gather_facts: false
+
+  vars:
+    ansible_connection: winrm
+    ansible_user: "{{ ansible_user }}"
+    ansible_password: "{{ ansible_password }}"
+
+    db_server: >-
+      {{ db_host | default(target_host) }}{{ ',' + port if port | default('', true) else '' }}
+    db_name: "{{ db_instance | default('', true) }}"
+    db_query: "{{ query | default('', true) }}"
+
+  tasks:
+    - name: Printing connection string
+      debug:
+        msg:
+          - "target_host={{ target_host }}"
+          - "port={{ port }}"
+          - "db_server={{ db_server }}"
+          - "query={{ db_query }}"
+
+    - name: Query execution
+      ansible.windows.win_powershell:
+        script: |
+          $ErrorActionPreference = "Stop"
+
+          $server   = "{{ db_server }}"
+          $database = "{{ db_name }}"
+
+          $query = @'
+          {{ db_query }}
+          '@
+
+          try {
+            $rows = Invoke-Sqlcmd `
+              -ServerInstance $server `
+              -Database $database `
+              -Query $query `
+              -TrustServerCertificate
+
+            if ($null -eq $rows) {
+              $rows = @()
+            }
+            $result = @{
+              status   = "ok"
+              rowCount = @($rows).Count
+              data     = @($rows | Select-Object * -ExcludeProperty RowError, RowState, Table, ItemArray, HasErrors)
+            }
+
+            $result | ConvertTo-Json -Depth 5 -Compress
+          }
+          catch {
+            $errorResult = @{
+              status = "failed"
+              error  = $_.Exception.Message
+            }
+
+            $errorResult | ConvertTo-Json -Depth 5 -Compress
+            exit 1
+          }
+      register: db_result
+      ignore_errors: true
+
+    - set_fact:
+        sql_result: "{{ db_result.output[0] | from_json }}"
+
+    - name: Show query response
+      ansible.builtin.debug:
+        msg: "{{ sql_result }}"
